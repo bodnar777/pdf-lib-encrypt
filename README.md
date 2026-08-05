@@ -65,4 +65,60 @@ representation) → derive the file key (Algorithm 2.B hash for R6) → encrypt 
 stream → write the `/Encrypt` dictionary. Unlock is the inverse, after validating the
 password against `/U` (or `/O` for the owner password).
 
-The
+The AES-256 path uses the Web Crypto API for SHA-256/384/512 and AES-CBC. Because Web Crypto
+always applies PKCS#7 padding, the CBC helpers drop the extra block when encrypting and append
+a synthetic one when decrypting, so the ciphertext matches the PDF specification exactly rather
+than pdf-lib's or the browser's own conventions.
+
+## Support matrix
+
+| PDF encryption | Read / unlock | Write |
+|---|---|---|
+| AES-256 — `/V5 /R6 /AESV3` (PDF 2.0, Acrobat X+) | ✅ | ✅ **default** |
+| AES-256 — `/V5 /R5` (deprecated Acrobat 9 extension) | ✅ | — |
+| RC4-128 — `/V2 /R3` | ✅ | ✅ via `{ algo: "rc4" }` |
+| RC4-40 — `/V1 /R2` | ✅ | — |
+| RC4 inside `/V4` crypt filters | ✅ | — |
+| AES-128 — `/V4 /AESV2` | ❌ clear error, never garbage | — |
+
+An unsupported handler throws with an explanatory message instead of silently producing a
+corrupted document.
+
+## Security notes
+
+- **AES-256 is the default and the only strength you should rely on.** `{ algo: "rc4" }` exists
+  purely so ancient viewers can open a file; RC4 is broken and must never be described to end
+  users as real protection.
+- **A wrong password throws.** The user password is validated against `/U`, then the owner
+  password against `/O`, *before* any object is touched. Many naive implementations skip this
+  and hand back a document full of garbage bytes that looks like a successful unlock.
+- **Encryption is not redaction.** Anyone with the password sees everything in the file. If
+  content must be unreadable without a password, it has to be removed, not merely covered.
+- The library never transmits anything. All key derivation and encryption happen in-process.
+
+## Requirements
+
+- **pdf-lib** `>= 1.17.0` (peer dependency — you install it yourself)
+- **Web Crypto** (`globalThis.crypto`): built in to every modern browser, web worker, and
+  **Node 19+**. Without `crypto.subtle`, `lock()` transparently falls back to RC4 and AES files
+  cannot be opened (you get a clear error, not a crash).
+- No native modules, no WASM, no bundled binaries. The published package is a single ES module.
+
+## Testing
+
+```sh
+npm install pdf-lib   # peer dep, for the tests
+npm test
+```
+
+Covers AES-256 header fields, plaintext removal, unlock round-trip, wrong-password rejection,
+`/P` permission passthrough, and the RC4 legacy path.
+
+This handler also ships inside [DollarFix PDF](https://dollarfixpdf.com), where every release
+additionally cross-validates the output against **pdf.js** — an independent implementation of
+the PDF specification — to confirm that real viewers accept the files and reject wrong
+passwords.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
