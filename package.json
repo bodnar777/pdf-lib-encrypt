@@ -10,7 +10,7 @@
   "peerDependencies": { "pdf-lib": ">=1.17.0" },
   "engines": { "node": ">=19" },
   "license": "MIT",
-  "author": "Oleksandr Bodnar",
+  "author": "DollarFix PDF (https://dollarfixpdf.com)",
   "repository": { "type": "git", "url": "git+https://github.com/bodnar777/pdf-lib-encrypt.git" },
   "homepage": "https://github.com/bodnar777/pdf-lib-encrypt#readme",
   "bugs": { "url": "https://github.com/bodnar777/pdf-lib-encrypt/issues" },

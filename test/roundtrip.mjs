@@ -77,6 +77,72 @@ async function textAfterUnlock(encrypted, password) {
   try { await textAfterUnlock(rc4, "bad"); } catch (e) { rc4Threw = /wrong password/i.test(e.message); }
   check("RC4 unlock(wrong password) THROWS", rc4Threw);
 
+  // ---- RC4-40 / revision 2, built by an INDEPENDENT reference encryptor ----
+  // R2 uses a 5-byte file key, skips Algorithm 2's 50-round re-hash, and needs a
+  // 10-byte per-object key (Algorithm 1: min(n+5,16)). Encrypting the fixture here
+  // with node:crypto — not with the library — means the library cannot "agree with
+  // its own bug": it must match the spec or the round-trip fails.
+  {
+    const { createHash } = await import("node:crypto");
+    const md5b = (b) => new Uint8Array(createHash("md5").update(Buffer.from(b)).digest());
+    const cat = (arrs) => { const t = arrs.reduce((n, a) => n + a.length, 0); const o = new Uint8Array(t); let k = 0; for (const a of arrs) { o.set(a, k); k += a.length; } return o; };
+    const PADSTR = new Uint8Array([0x28,0xBF,0x4E,0x5E,0x4E,0x75,0x8A,0x41,0x64,0x00,0x4E,0x56,0xFF,0xFA,0x01,0x08,0x2E,0x2E,0x00,0xB6,0xD0,0x68,0x3E,0x80,0x2F,0x0C,0xA9,0xFE,0x64,0x53,0x69,0x7A]);
+    const rc4ref = (key, data) => {
+      const S = new Uint8Array(256); for (let i = 0; i < 256; i++) S[i] = i;
+      for (let i = 0, j = 0; i < 256; i++) { j = (j + S[i] + key[i % key.length]) & 255; [S[i], S[j]] = [S[j], S[i]]; }
+      const out = new Uint8Array(data.length);
+      for (let n = 0, i = 0, j = 0; n < data.length; n++) { i = (i + 1) & 255; j = (j + S[i]) & 255; [S[i], S[j]] = [S[j], S[i]]; out[n] = data[n] ^ S[(S[i] + S[j]) & 255]; }
+      return out;
+    };
+    const pad = (pw) => { const b = new TextEncoder().encode(pw).slice(0, 32); return cat([b, PADSTR.slice(0, 32 - b.length)]); };
+    const p32le = (v) => new Uint8Array([v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255]);
+    const N = 5, PERM = -1, ID0 = new Uint8Array(16).fill(0xAB);
+    // Algorithm 3 (/O), R2: no 50-round re-hash, 1 RC4 pass
+    const oKey = md5b(pad("owner")).slice(0, N);
+    const O = rc4ref(oKey, pad("user"));
+    // Algorithm 2 (file key), R2
+    const fileKey = md5b(cat([pad("user"), O, p32le(PERM), ID0])).slice(0, N);
+    // Algorithm 4 (/U), R2
+    const U = rc4ref(fileKey, PADSTR);
+    // Algorithm 1: object key for object 1 gen 0 -> min(N+5,16) = 10 bytes
+    const oKeyObj = md5b(cat([fileKey, new Uint8Array([1, 0, 0, 0, 0])])).slice(0, Math.min(N + 5, 16));
+    const secret = new TextEncoder().encode("SECRET-MARKER");
+    const cipherTitle = rc4ref(oKeyObj, secret);
+    const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+
+    const objs = [
+      "1 0 obj\n<< /Title <" + hex(cipherTitle) + "> >>\nendobj\n",
+      "2 0 obj\n<< /Type /Catalog /Pages 3 0 R >>\nendobj\n",
+      "3 0 obj\n<< /Type /Pages /Kids [4 0 R] /Count 1 >>\nendobj\n",
+      "4 0 obj\n<< /Type /Page /Parent 3 0 R /MediaBox [0 0 200 100] >>\nendobj\n",
+      "5 0 obj\n<< /Filter /Standard /V 1 /R 2 /O <" + hex(O) + "> /U <" + hex(U) + "> /P " + PERM + " >>\nendobj\n",
+    ];
+    let pdf = "%PDF-1.4\n"; const offs = [];
+    for (const o of objs) { offs.push(pdf.length); pdf += o; }
+    const xref = pdf.length;
+    pdf += "xref\n0 " + (objs.length + 1) + "\n0000000000 65535 f \n";
+    for (const o of offs) pdf += String(o).padStart(10, "0") + " 00000 n \n";
+    pdf += "trailer\n<< /Size " + (objs.length + 1) + " /Root 2 0 R /Encrypt 5 0 R /Info 1 0 R /ID [<" + hex(ID0) + "> <" + hex(ID0) + ">] >>\nstartxref\n" + xref + "\n%%EOF";
+    const fixture = new TextEncoder().encode(pdf);
+
+    const doc = await pdfLib.PDFDocument.load(fixture, { ignoreEncryption: true, updateMetadata: false });
+    const removed = await unlockInPlace(doc, "user");
+    const title = doc.getTitle();
+    check("RC4-40 (/V1 /R2) built by an independent encryptor decrypts to the ORIGINAL text",
+      removed === true && title === "SECRET-MARKER");
+
+    let r2Threw = false;
+    try {
+      const d2 = await pdfLib.PDFDocument.load(fixture, { ignoreEncryption: true, updateMetadata: false });
+      await unlockInPlace(d2, "nope");
+    } catch (e) { r2Threw = /wrong password/i.test(e.message); }
+    check("RC4-40 (/V1 /R2) rejects a wrong password", r2Threw);
+
+    const ownerDoc = await pdfLib.PDFDocument.load(fixture, { ignoreEncryption: true, updateMetadata: false });
+    check("RC4-40 (/V1 /R2) also accepts the OWNER password",
+      (await unlockInPlace(ownerDoc, "owner")) === true && ownerDoc.getTitle() === "SECRET-MARKER");
+  }
+
   console.log(`\n${failed ? "✗" : "✓"} pdf-lib-encrypt: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error("FATAL", e); process.exit(1); });

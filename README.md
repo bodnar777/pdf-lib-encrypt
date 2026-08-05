@@ -123,6 +123,13 @@ handler throws with an explanatory message instead of silently producing a corru
   If you need a guarantee of AES-256, check `globalThis.crypto?.subtle` before calling, or
   serve the page over a secure context.
 - No native modules, no WASM, no bundled binaries. The published package is a single ES module.
+- **ESM only.** Use `import`. `require("pdf-lib-encrypt")` works only on Node 22.12+, which added
+  `require(esm)`; on older Node it fails with `ERR_REQUIRE_ESM`. From CommonJS, use a dynamic
+  import instead:
+
+  ```js
+  const { configure, lock } = await import("pdf-lib-encrypt");
+  ```
 
 ## Alternatives
 

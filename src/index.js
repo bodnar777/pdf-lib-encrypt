@@ -123,27 +123,43 @@ function ownerRc4Key(ownerPw, R, keyLen) {
   if ((R == null ? 3 : R) >= 3) for (let i = 0; i < 50; i++) h = md5(h.slice(0, n));
   return h.slice(0, n);
 }
+// Algorithms 3/5 step: the 20 XOR rounds derive a key of the SAME length as the
+// file key. Building it at the fixed KEYLEN made key[j] `undefined` past the real
+// end, and `undefined ^ i === i` — so the tail was silently filled with the round
+// counter, giving a wrong key for every sub-128-bit file key.
+function xorKey(base, i) {
+  const k = new Uint8Array(base.length);
+  for (let j = 0; j < base.length; j++) k[j] = base[j] ^ i;
+  return k;
+}
 function computeO(ownerPw, userPw) {
   const rkey = ownerRc4Key(ownerPw);
   let data = padPw(userPw);
-  for (let i = 0; i <= 19; i++) { const k = new Uint8Array(KEYLEN); for (let j = 0; j < KEYLEN; j++) k[j] = rkey[j] ^ i; data = rc4(k, data); }
+  for (let i = 0; i <= 19; i++) data = rc4(xorKey(rkey, i), data);
   return data;
 }
-// Recover the padded USER password from /O using the owner password (R3+).
+// Recover the padded USER password from /O using the owner password.
+// Algorithm 3 step (f) — the extra 19 XOR rounds — applies to R>=3 only; at R2
+// /O is a SINGLE RC4 pass, so it must be undone with a single pass too.
 function userPwFromO(ownerPw, O, R, keyLen) {
   const rkey = ownerRc4Key(ownerPw, R, keyLen);
   let data = O.slice(0);
-  for (let i = 19; i >= 0; i--) { const k = new Uint8Array(KEYLEN); for (let j = 0; j < KEYLEN; j++) k[j] = rkey[j] ^ i; data = rc4(k, data); }
+  if ((R == null ? 3 : R) >= 3) { for (let i = 19; i >= 0; i--) data = rc4(xorKey(rkey, i), data); }
+  else data = rc4(rkey, data);
   return data;
 }
 function computeU(key, id0) {
   let data = md5(concat([PAD, id0])).slice(0, 16);
-  for (let i = 0; i <= 19; i++) { const k = new Uint8Array(KEYLEN); for (let j = 0; j < KEYLEN; j++) k[j] = key[j] ^ i; data = rc4(k, data); }
+  for (let i = 0; i <= 19; i++) data = rc4(xorKey(key, i), data);
   return concat([data, new Uint8Array(16)]);
 }
 function computeU_R2(key) { return rc4(key, PAD); }
+// ISO 32000 Algorithm 1 step (d): take the first (n + 5) bytes, capped at 16,
+// where n is the length of the FILE key — not a fixed constant. Hardcoding 16
+// produced a wrong per-object key for any file key shorter than 128-bit (RC4-40),
+// which decrypted the document into garbage instead of failing loudly.
 function objKey(key, num, gen) {
-  return md5(concat([key, new Uint8Array([num & 255, (num >>> 8) & 255, (num >>> 16) & 255, gen & 255, (gen >>> 8) & 255])])).slice(0, Math.min(KEYLEN + 5, 16));
+  return md5(concat([key, new Uint8Array([num & 255, (num >>> 8) & 255, (num >>> 16) & 255, gen & 255, (gen >>> 8) & 255])])).slice(0, Math.min(key.length + 5, 16));
 }
 
 /* ================= AES helpers (WebCrypto) ================================== */
@@ -373,7 +389,9 @@ async function resolveRc4(enc, ctx, P, password, R, V) {
   // /V 2 producer uses, even though the spec's nominal default is 40.
   const lenV = enc.get(P.PDFName.of("Length"));
   const declaredBits = lenV && lenV.asNumber ? lenV.asNumber() : 0;
-  const keyLen = R === 2 ? 5
+  // /V 1 and R2 are 40-bit by definition; otherwise trust a declared /Length and
+  // fall back to 128-bit (what this library writes and what /V 2 producers use).
+  const keyLen = (R === 2 || V === 1) ? 5
     : (declaredBits >= 40 && declaredBits <= 128 ? Math.floor(declaredBits / 8) : KEYLEN);
 
   const check = (padded) => {
