@@ -1,0 +1,18 @@
+{
+  "name": "pdf-lib-encrypt",
+  "version": "1.0.0",
+  "description": "PDF encryption for pdf-lib: AES-256 (/V5 /R6) password protection and unlock, with validated passwords and RC4-128 legacy compatibility. Pure JS on WebCrypto, zero dependencies.",
+  "type": "module",
+  "main": "src/index.js",
+  "exports": { ".": "./src/index.js" },
+  "files": ["src", "README.md", "LICENSE"],
+  "keywords": ["pdf", "pdf-lib", "encryption", "aes-256", "aes", "password", "protect", "encrypt", "decrypt", "unlock", "security", "iso-32000"],
+  "peerDependencies": { "pdf-lib": ">=1.17.0" },
+  "engines": { "node": ">=19" },
+  "license": "MIT",
+  "author": "Oleksandr Bodnar",
+  "repository": { "type": "git", "url": "git+https://github.com/bodnar777/pdf-lib-encrypt.git" },
+  "homepage": "https://github.com/bodnar777/pdf-lib-encrypt#readme",
+  "bugs": { "url": "https://github.com/bodnar777/pdf-lib-encrypt/issues" },
+  "scripts": { "test": "node test/roundtrip.mjs" }
+}
