@@ -80,9 +80,25 @@ than pdf-lib's or the browser's own conventions.
 | RC4-40 — `/V1 /R2` | ✅ | — |
 | RC4 inside `/V4` crypt filters | ✅ | — |
 | AES-128 — `/V4 /AESV2` | ❌ clear error, never garbage | — |
+| Public-key handlers (`/Adobe.PubSec`) | ❌ clear error | — |
 
-An unsupported handler throws with an explanatory message instead of silently producing a
-corrupted document.
+Both the user password and the owner password are accepted when unlocking. An unsupported
+handler throws with an explanatory message instead of silently producing a corrupted document:
+
+| Situation | Error |
+|---|---|
+| Wrong password | `Wrong password for this PDF.` |
+| AES-128 source | `This PDF uses AES-128 protection this editor cannot open yet…` |
+| Non-standard handler | `This document uses a security handler this editor cannot open.` |
+| AES file, no `crypto.subtle` | `This browser cannot open AES-encrypted PDFs.` |
+
+### Known limitations
+
+- **One password per document.** `lock()` sets the owner password equal to the user password,
+  so it produces "open password" protection — not a separate permissions password.
+- **`/P` is written but not enforced on unlock.** Permission flags are advisory in every PDF
+  reader; treat them as metadata, never as a control.
+- The trailer `/ID` is replaced with a fresh random value when locking.
 
 ## Security notes
 
@@ -100,9 +116,28 @@ corrupted document.
 
 - **pdf-lib** `>= 1.17.0` (peer dependency — you install it yourself)
 - **Web Crypto** (`globalThis.crypto`): built in to every modern browser, web worker, and
-  **Node 19+**. Without `crypto.subtle`, `lock()` transparently falls back to RC4 and AES files
-  cannot be opened (you get a clear error, not a crash).
+  **Node 19+**. The module **throws on import** if it is missing entirely
+  (`code: "NO_WEBCRYPTO"`), so the failure is loud rather than silent.
+- ⚠️ In the rare case where `crypto` exists but **`crypto.subtle` does not** — a browser page
+  served over plain HTTP rather than HTTPS — `lock()` **silently falls back to RC4-128**.
+  If you need a guarantee of AES-256, check `globalThis.crypto?.subtle` before calling, or
+  serve the page over a secure context.
 - No native modules, no WASM, no bundled binaries. The published package is a single ES module.
+
+## Alternatives
+
+Worth knowing before you choose this one:
+
+- **[`@cantoo/pdf-lib`](https://www.npmjs.com/package/@cantoo/pdf-lib)** — a maintained fork of
+  pdf-lib that builds encryption into `save()`. It writes AES-256 at revision **R5** (the
+  deprecated Acrobat 9 extension) rather than R6. Choose it if you are willing to replace your
+  pdf-lib dependency with a fork; choose this module if you want to keep upstream pdf-lib and
+  add encryption beside it.
+- **qpdf-based tools** (`node-qpdf`, qpdf-wasm) — a mature C++ implementation, but it means a
+  native binary or a multi-megabyte WASM payload, and it operates on files rather than on a
+  `PDFDocument` you already have in memory.
+
+This module's niche is narrow on purpose: **upstream pdf-lib, in the browser, no binaries.**
 
 ## Testing
 

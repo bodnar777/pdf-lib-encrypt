@@ -107,16 +107,21 @@ function sameBytes(a, b, len) {
 }
 
 /* ================= RC4 handler (legacy: read always, write on request) ======= */
-function computeKeyFromPadded(padded, O, P, id0) {
+// ISO 32000 Algorithm 2. Revision 2 uses a 5-byte (40-bit) key and SKIPS the
+// 50-round re-hash of step (f) — that round is R>=3 only. Applying the R3 recipe
+// to an R2 file yields a wrong key, so a correct password was rejected as wrong.
+function computeKeyFromPadded(padded, O, P, id0, R, keyLen) {
+  const n = keyLen || KEYLEN;
   let h = md5(concat([padded, O, p32(P), id0]));
-  for (let i = 0; i < 50; i++) h = md5(h.slice(0, KEYLEN));
-  return h.slice(0, KEYLEN);
+  if ((R == null ? 3 : R) >= 3) for (let i = 0; i < 50; i++) h = md5(h.slice(0, n));
+  return h.slice(0, n);
 }
-function computeKey(pw, O, P, id0) { return computeKeyFromPadded(padPw(pw), O, P, id0); }
-function ownerRc4Key(ownerPw) {
+function computeKey(pw, O, P, id0, R, keyLen) { return computeKeyFromPadded(padPw(pw), O, P, id0, R, keyLen); }
+function ownerRc4Key(ownerPw, R, keyLen) {
+  const n = keyLen || KEYLEN;
   let h = md5(padPw(ownerPw));
-  for (let i = 0; i < 50; i++) h = md5(h.slice(0, KEYLEN));
-  return h.slice(0, KEYLEN);
+  if ((R == null ? 3 : R) >= 3) for (let i = 0; i < 50; i++) h = md5(h.slice(0, n));
+  return h.slice(0, n);
 }
 function computeO(ownerPw, userPw) {
   const rkey = ownerRc4Key(ownerPw);
@@ -125,8 +130,8 @@ function computeO(ownerPw, userPw) {
   return data;
 }
 // Recover the padded USER password from /O using the owner password (R3+).
-function userPwFromO(ownerPw, O) {
-  const rkey = ownerRc4Key(ownerPw);
+function userPwFromO(ownerPw, O, R, keyLen) {
+  const rkey = ownerRc4Key(ownerPw, R, keyLen);
   let data = O.slice(0);
   for (let i = 19; i >= 0; i--) { const k = new Uint8Array(KEYLEN); for (let j = 0; j < KEYLEN; j++) k[j] = rkey[j] ^ i; data = rc4(k, data); }
   return data;
@@ -363,14 +368,22 @@ async function resolveRc4(enc, ctx, P, password, R, V) {
   const idArr = ctx.trailerInfo.ID;
   const id0 = idArr ? idArr.get(0).asBytes() : new Uint8Array(0);
 
+  // /Length is in BITS. R2 (/V 1) is fixed at 40-bit; for V2+ we keep 128-bit as
+  // the fallback because that is what this library writes and what virtually every
+  // /V 2 producer uses, even though the spec's nominal default is 40.
+  const lenV = enc.get(P.PDFName.of("Length"));
+  const declaredBits = lenV && lenV.asNumber ? lenV.asNumber() : 0;
+  const keyLen = R === 2 ? 5
+    : (declaredBits >= 40 && declaredBits <= 128 ? Math.floor(declaredBits / 8) : KEYLEN);
+
   const check = (padded) => {
-    const key = computeKeyFromPadded(padded, O, Pn, id0);
+    const key = computeKeyFromPadded(padded, O, Pn, id0, R, keyLen);
     const calc = R === 2 ? computeU_R2(key) : computeU(key, id0);
     // R3+ compares the first 16 bytes only (the rest is an arbitrary salt).
     return sameBytes(calc, Ustored, R === 2 ? 32 : 16) ? key : null;
   };
   let key = check(padPw(password));
-  if (!key) key = check(userPwFromO(password, O));      // maybe it's the OWNER password
+  if (!key) key = check(userPwFromO(password, O, R, keyLen));  // maybe it's the OWNER password
   if (!key) throw new Error(WRONG_PW);
   return (num, gen) => { const ok = objKey(key, num, gen); return async (bytes) => rc4(ok, bytes); };
 }
