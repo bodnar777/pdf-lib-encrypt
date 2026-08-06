@@ -472,6 +472,25 @@ async function unlockInPlace(doc, password) {
   if (!encRef) return false;
   const enc = ctx.lookup(encRef);
   if (!(enc instanceof P.PDFDict)) return false;
+  // pdf-lib decompresses object streams at LOAD time, before this function can
+  // decrypt them — so an encrypted /ObjStm fails to inflate and every object
+  // inside it is already gone by the time we run. Decrypting what remains and
+  // stripping /Encrypt would report success over a document that silently lost
+  // its /Info, page tree entries or annotations.
+  // The naive guard (look for a PDFRawStream whose /Type is /ObjStm) does NOT
+  // work: the broken stream never becomes a PDFRawStream. What pdf-lib leaves
+  // behind is a PDFInvalidObject, which is the reliable signal.
+  if (P.PDFInvalidObject) {
+    for (const [, o] of ctx.enumerateIndirectObjects()) {
+      if (o instanceof P.PDFInvalidObject) {
+        throw new Error(
+          "This PDF stores objects in compressed object streams, which pdf-lib cannot parse while " +
+          "they are still encrypted — part of the document was already lost when it was loaded. " +
+          "Decrypt it with a tool that handles object streams first.");
+      }
+    }
+  }
+
   const filter = enc.get(P.PDFName.of("Filter"));
   if (filter && filter.asString && filter.asString() !== "/Standard") {
     throw new Error("Unsupported security handler: only the ISO 32000 Standard handler is implemented.");

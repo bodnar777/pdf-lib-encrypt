@@ -86,6 +86,7 @@ than pdf-lib's or the browser's own conventions.
 | RC4-40 — `/V1 /R2` | ✅ | — |
 | RC4 inside `/V4` crypt filters (`/StmF`, `/StrF`, any filter name) | ✅ | — |
 | AES-128 — `/V4 /AESV2` | ❌ clear error, never garbage | — |
+| Any cipher, inside compressed object streams | ❌ clear error (see limitations) | — |
 | Public-key handlers (`/Adobe.PubSec`) | ❌ clear error | — |
 
 Both the user password and the owner password are accepted when unlocking. An unsupported
@@ -101,6 +102,14 @@ handler throws with an explanatory message instead of silently producing a corru
 | AES file, no `crypto.subtle` | `Web Crypto is unavailable; AES decryption requires a secure context.` |
 
 ### Known limitations
+
+- **Compressed object streams are refused.** pdf-lib inflates `/ObjStm` while
+  *loading*, before this module can decrypt anything, so an encrypted object stream
+  is already unreadable by the time `unlockInPlace()` runs and part of the document
+  is gone. Rather than decrypt what survived and report success, it throws. This
+  matters in practice: object streams are the **default** output of pdf-lib itself
+  and of `@cantoo/pdf-lib`, so many foreign encrypted files land here. Files this
+  module produces are unaffected — `lock()` writes without object streams.
 
 - **One password per document.** `lock()` sets the owner password equal to the user password,
   so it produces "open password" protection — not a separate permissions password.

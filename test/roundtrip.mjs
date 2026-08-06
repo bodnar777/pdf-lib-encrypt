@@ -254,6 +254,46 @@ async function textAfterUnlock(encrypted, password) {
     check("/V5 declaring a non-AESV3 filter THROWS (crypt filters are checked at V>=5 too)", v5Threw);
   }
 
+  // ---- object streams: refuse rather than report success over lost data ----
+  // pdf-lib inflates /ObjStm at LOAD time, before unlockInPlace can decrypt it, so
+  // an encrypted object stream is already destroyed when we get the document. The
+  // fixture is produced by @cantoo/pdf-lib (a real encryptor, object streams on by
+  // default), so this is the shape a user actually hits.
+  {
+    let cantoo = null;
+    try { cantoo = await import("@cantoo/pdf-lib"); } catch (e) { /* optional dev dep */ }
+    if (!cantoo) {
+      console.log("  --  object-stream guard SKIPPED (@cantoo/pdf-lib not installed)");
+    } else {
+      const mk = async (useObjectStreams) => {
+        const d = await cantoo.PDFDocument.create();
+        d.addPage([300, 200]);
+        d.setTitle("OBJSTM-FIXTURE");
+        d.encrypt({ userPassword: "abcd", ownerPassword: "abcd" });
+        return await d.save({ useObjectStreams });
+      };
+      const withStm = await mk(true);
+      let threw = false, returnedTrue = false;
+      try {
+        const d = await pdfLib.PDFDocument.load(withStm, { ignoreEncryption: true, updateMetadata: false });
+        returnedTrue = (await unlockInPlace(d, "abcd")) === true;
+      } catch (e) { threw = /object streams/.test(e.message); }
+      check("an encrypted object stream THROWS instead of reporting success over lost objects",
+        threw && !returnedTrue);
+
+      // control: the same producer without object streams must NOT trip the guard
+      // (it is refused for an unrelated, honest reason — @cantoo writes AES-128)
+      const noStm = await mk(false);
+      let msg = "";
+      try {
+        const d2 = await pdfLib.PDFDocument.load(noStm, { ignoreEncryption: true, updateMetadata: false });
+        await unlockInPlace(d2, "abcd");
+      } catch (e) { msg = e.message; }
+      check("a file without object streams does not trip the guard (no false positive)",
+        msg !== "" && !/object streams/.test(msg));
+    }
+  }
+
   console.log(`\n${failed ? "✗" : "✓"} pdf-lib-encrypt: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error("FATAL", e); process.exit(1); });
