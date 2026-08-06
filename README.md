@@ -2,18 +2,23 @@
 
 **AES-256 password protection (and unlock) for [pdf-lib](https://github.com/Hopding/pdf-lib).**
 
-pdf-lib deliberately ships **no encryption support at all**
-([Hopding/pdf-lib#98](https://github.com/Hopding/pdf-lib/issues/98)) — a document that needs
-a password, or one you need to strip a password from, is a dead end. This module implements
-the ISO 32000 **standard security handler** on pdf-lib's own parsed object graph:
+Stock pdf-lib ships **no encryption support at all** — verified against 1.17.1, its current
+release. People have asked since 2019: [#243](https://github.com/Hopding/pdf-lib/issues/243)
+and [#917](https://github.com/Hopding/pdf-lib/issues/917) were both closed in 2021 pointing at
+the encryption PR [#1015](https://github.com/Hopding/pdf-lib/pull/1015), which has sat unmerged
+ever since; [#1680](https://github.com/Hopding/pdf-lib/issues/1680) is still open and
+unanswered. This module implements the ISO 32000 **standard security handler** on pdf-lib's own
+parsed object graph:
 
-- **Write: AES-256** (`/V5 /R6 /AESV3` — PDF 2.0, opens in Acrobat X+ and every modern viewer).
+- **Write: AES-256** (`/V5 /R6 /AESV3` — PDF 2.0, opens in Acrobat X+, Preview, pdf.js and other current viewers).
 - **Read/unlock: AES-256 and RC4** (R2/R3/R4-V2); AES-128 (`/AESV2`) is detected and
   rejected with a clear error instead of producing garbage.
 - **Passwords are validated** (user hash, then owner hash) *before* anything is decrypted —
   a wrong password **throws**, it never silently "succeeds" into a corrupted document.
 - **RC4-128 write** stays available behind `{ algo: "rc4" }` strictly for very old viewers.
-  RC4 is cryptographically broken — never present it as real protection.
+  RC4 is cryptographically broken — never present it as real protection. It is reached **only**
+  by that explicit opt-in: without Web Crypto, `lock()` now throws rather than quietly
+  downgrading AES-256 to RC4.
 
 Pure JavaScript on the Web Crypto API. Runs in browsers, workers and Node 19+.
 No native modules, no WASM, no dependencies beyond pdf-lib itself.
@@ -78,7 +83,7 @@ than pdf-lib's or the browser's own conventions.
 | AES-256 — `/V5 /R5` (deprecated Acrobat 9 extension) | ✅ | — |
 | RC4-128 — `/V2 /R3` | ✅ | ✅ via `{ algo: "rc4" }` |
 | RC4-40 — `/V1 /R2` | ✅ | — |
-| RC4 inside `/V4` crypt filters | ✅ | — |
+| RC4 inside `/V4` crypt filters (`/StmF`, `/StrF`, any filter name) | ✅ | — |
 | AES-128 — `/V4 /AESV2` | ❌ clear error, never garbage | — |
 | Public-key handlers (`/Adobe.PubSec`) | ❌ clear error | — |
 
@@ -88,9 +93,11 @@ handler throws with an explanatory message instead of silently producing a corru
 | Situation | Error |
 |---|---|
 | Wrong password | `Wrong password for this PDF.` |
-| AES-128 source | `This PDF uses AES-128 protection this editor cannot open yet…` |
-| Non-standard handler | `This document uses a security handler this editor cannot open.` |
-| AES file, no `crypto.subtle` | `This browser cannot open AES-encrypted PDFs.` |
+| AES-128 source | `Unsupported encryption: AES-128 (/AESV2) is not implemented.` |
+| Non-standard handler | `Unsupported security handler: only the ISO 32000 Standard handler is implemented.` |
+| `/StmF` or `/StrF` names a filter missing from `/CF` | `Malformed security handler: crypt filter … is not defined in /CF.` |
+| `/EFF` encrypts embedded files separately | `This PDF encrypts embedded files separately (/EFF), which this module cannot decrypt yet.` |
+| AES file, no `crypto.subtle` | `Web Crypto is unavailable; AES decryption requires a secure context.` |
 
 ### Known limitations
 
@@ -106,8 +113,8 @@ handler throws with an explanatory message instead of silently producing a corru
   purely so ancient viewers can open a file; RC4 is broken and must never be described to end
   users as real protection.
 - **A wrong password throws.** The user password is validated against `/U`, then the owner
-  password against `/O`, *before* any object is touched. Many naive implementations skip this
-  and hand back a document full of garbage bytes that looks like a successful unlock.
+  password against `/O`, *before* any object is touched. An implementation that skips this step
+  hands back a document full of garbage bytes that looks like a successful unlock.
 - **Encryption is not redaction.** Anyone with the password sees everything in the file. If
   content must be unreadable without a password, it has to be removed, not merely covered.
 - The library never transmits anything. All key derivation and encryption happen in-process.
@@ -118,10 +125,10 @@ handler throws with an explanatory message instead of silently producing a corru
 - **Web Crypto** (`globalThis.crypto`): built in to every modern browser, web worker, and
   **Node 19+**. The module **throws on import** if it is missing entirely
   (`code: "NO_WEBCRYPTO"`), so the failure is loud rather than silent.
-- ⚠️ In the rare case where `crypto` exists but **`crypto.subtle` does not** — a browser page
-  served over plain HTTP rather than HTTPS — `lock()` **silently falls back to RC4-128**.
-  If you need a guarantee of AES-256, check `globalThis.crypto?.subtle` before calling, or
-  serve the page over a secure context.
+- If `crypto` exists but **`crypto.subtle` does not** — a browser page served over plain HTTP
+  rather than HTTPS — `lock()` **throws** (`code: "NO_SUBTLE"`). Earlier versions silently fell
+  back to RC4-128; they no longer do. Serve the page from a secure context, or pass
+  `{ algo: "rc4" }` if you genuinely want the legacy cipher.
 - No native modules, no WASM, no bundled binaries. The published package is a single ES module.
 - **ESM only.** Use `import`. `require("pdf-lib-encrypt")` works only on Node 22.12+, which added
   `require(esm)`; on older Node it fails with `ERR_REQUIRE_ESM`. From CommonJS, use a dynamic
@@ -133,18 +140,20 @@ handler throws with an explanatory message instead of silently producing a corru
 
 ## Alternatives
 
-Worth knowing before you choose this one:
+This is a small module in a space that already has a bigger player. Worth knowing before you
+choose this one:
 
 - **[`@cantoo/pdf-lib`](https://www.npmjs.com/package/@cantoo/pdf-lib)** — a maintained fork of
-  pdf-lib that builds encryption into `save()`. It writes AES-256 at revision **R5** (the
-  deprecated Acrobat 9 extension) rather than R6. Choose it if you are willing to replace your
-  pdf-lib dependency with a fork; choose this module if you want to keep upstream pdf-lib and
-  add encryption beside it.
+  pdf-lib (~428k weekly downloads) that does both sides: it encrypts via `doc.encrypt({...})`
+  before `save()`, and decrypts via `load(bytes, { password })`. If you are willing to swap your
+  `pdf-lib` dependency for a fork, it is the more complete option and you should probably use it.
+  Choose this module only if you must keep the upstream `pdf-lib` package and add encryption
+  beside it.
 - **qpdf-based tools** (`node-qpdf`, qpdf-wasm) — a mature C++ implementation, but it means a
   native binary or a multi-megabyte WASM payload, and it operates on files rather than on a
   `PDFDocument` you already have in memory.
 
-This module's niche is narrow on purpose: **upstream pdf-lib, in the browser, no binaries.**
+This module's niche is narrow on purpose: **encryption bolted onto upstream `pdf-lib`, without swapping your dependency for a fork.**
 
 ## Testing
 
@@ -156,11 +165,10 @@ npm test
 Covers AES-256 header fields, plaintext removal, unlock round-trip, wrong-password rejection,
 `/P` permission passthrough, and the RC4 legacy path.
 
-This handler also ships inside [DollarFix PDF](https://dollarfixpdf.com), where every release
-additionally cross-validates the output against **pdf.js** — an independent implementation of
-the PDF specification — to confirm that real viewers accept the files and reject wrong
-passwords.
+The RC4-40 fixtures are encrypted by an **independent reference implementation** built on
+`node:crypto`, not by this library — so the tests cannot pass by agreeing with a bug of their
+own. This handler also ships inside [DollarFix PDF](https://dollarfixpdf.com).
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT — see [LICENSE](https://github.com/bodnar777/pdf-lib-encrypt/blob/main/LICENSE).

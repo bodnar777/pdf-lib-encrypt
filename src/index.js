@@ -1,7 +1,8 @@
 /**
  * pdf-lib-encrypt — PDF standard security handler for pdf-lib.
  *
- * pdf-lib ships no encryption support at all (Hopding/pdf-lib#98). This module
+ * pdf-lib ships no encryption support at all (Hopding/pdf-lib#243, #917, #1680;
+ * PR #1015 open since 2021). This module
  * implements the ISO 32000 standard security handler on pdf-lib's parsed object
  * graph: encrypt/decrypt every string and stream, add/remove /Encrypt.
  *
@@ -110,17 +111,27 @@ function sameBytes(a, b, len) {
 // ISO 32000 Algorithm 2. Revision 2 uses a 5-byte (40-bit) key and SKIPS the
 // 50-round re-hash of step (f) — that round is R>=3 only. Applying the R3 recipe
 // to an R2 file yields a wrong key, so a correct password was rejected as wrong.
-function computeKeyFromPadded(padded, O, P, id0, R, keyLen) {
+function computeKeyFromPadded(padded, O, P, id0, R, keyLen, encryptMetadata) {
   const n = keyLen || KEYLEN;
-  let h = md5(concat([padded, O, p32(P), id0]));
+  const parts = [padded, O, p32(P), id0];
+  // Algorithm 2 step (f): at R>=4 with /EncryptMetadata false, four 0xFF bytes are
+  // appended to the hash input. Skipping it derives a DIFFERENT file key, so a
+  // correct password was rejected on any V4 file with unencrypted metadata.
+  // Strict === false: the entry is optional and defaults to true (Table 21).
+  if ((R == null ? 3 : R) >= 4 && encryptMetadata === false) parts.push(new Uint8Array([255, 255, 255, 255]));
+  let h = md5(concat(parts));
   if ((R == null ? 3 : R) >= 3) for (let i = 0; i < 50; i++) h = md5(h.slice(0, n));
   return h.slice(0, n);
 }
-function computeKey(pw, O, P, id0, R, keyLen) { return computeKeyFromPadded(padPw(pw), O, P, id0, R, keyLen); }
+function computeKey(pw, O, P, id0, R, keyLen, encryptMetadata) { return computeKeyFromPadded(padPw(pw), O, P, id0, R, keyLen, encryptMetadata); }
 function ownerRc4Key(ownerPw, R, keyLen) {
   const n = keyLen || KEYLEN;
   let h = md5(padPw(ownerPw));
-  if ((R == null ? 3 : R) >= 3) for (let i = 0; i < 50; i++) h = md5(h.slice(0, n));
+  // Algorithm 3 step (c) re-hashes the FULL previous digest — unlike Algorithm 2
+  // step (h), which re-hashes only the first n bytes. Identical at n=16 (which is
+  // why RC4-128 tests never caught it); they diverge for a 40-bit key at R3, where
+  // a CORRECT owner password was rejected.
+  if ((R == null ? 3 : R) >= 3) for (let i = 0; i < 50; i++) h = md5(h);
   return h.slice(0, n);
 }
 // Algorithms 3/5 step: the 20 XOR rounds derive a key of the SAME length as the
@@ -368,7 +379,15 @@ async function lock(plainBytes, password, opts) {
   // /P permissions bitfield. Default -4 = allow everything (reserved bits 1,2 set
   // to 0, all others to 1). Callers may pass their own raw signed 32-bit /P value.
   const Pperm = (opts && Number.isInteger(opts.permissions)) ? (opts.permissions | 0) : -4;
-  if (algo === "rc4" || !subtle) await lockRc4(doc, password, Pperm);
+  if (algo === "rc4") await lockRc4(doc, password, Pperm);
+  else if (!subtle) {
+    // Never downgrade AES-256 to broken RC4 behind the caller's back. Web Crypto's
+    // subtle is absent on insecure origins; a caller who asked for AES-256 and
+    // silently received RC4 is worse off than one who received an error.
+    throw Object.assign(new Error(
+      "AES-256 requires Web Crypto (crypto.subtle), which is unavailable here \u2014 a secure context (HTTPS) is needed. " +
+      "Pass { algo: \"rc4\" } to request the legacy cipher explicitly."), { code: "NO_SUBTLE" });
+  }
   else await lockAes256(doc, password, Pperm);
   return await doc.save({ useObjectStreams: false, updateMetadata: false });
 }
@@ -377,7 +396,7 @@ async function lock(plainBytes, password, opts) {
 const WRONG_PW = "Wrong password for this PDF.";
 
 // Returns { cipherFor } for a validated password, or throws.
-async function resolveRc4(enc, ctx, P, password, R, V) {
+async function resolveRc4(enc, ctx, P, password, R, V, encryptMetadata) {
   const O = enc.get(P.PDFName.of("O")).asBytes();
   const Ustored = enc.get(P.PDFName.of("U")).asBytes();
   const Pn = enc.get(P.PDFName.of("P")).asNumber() | 0;
@@ -395,7 +414,7 @@ async function resolveRc4(enc, ctx, P, password, R, V) {
     : (declaredBits >= 40 && declaredBits <= 128 ? Math.floor(declaredBits / 8) : KEYLEN);
 
   const check = (padded) => {
-    const key = computeKeyFromPadded(padded, O, Pn, id0, R, keyLen);
+    const key = computeKeyFromPadded(padded, O, Pn, id0, R, keyLen, encryptMetadata);
     const calc = R === 2 ? computeU_R2(key) : computeU(key, id0);
     // R3+ compares the first 16 bytes only (the rest is an arbitrary salt).
     return sameBytes(calc, Ustored, R === 2 ? 32 : 16) ? key : null;
@@ -407,7 +426,7 @@ async function resolveRc4(enc, ctx, P, password, R, V) {
 }
 
 async function resolveAes(enc, P, password, R) {
-  if (!subtle) throw new Error("This browser cannot open AES-encrypted PDFs.");
+  if (!subtle) throw new Error("Web Crypto is unavailable; AES decryption requires a secure context.");
   const U = enc.get(P.PDFName.of("U")).asBytes();
   const O = enc.get(P.PDFName.of("O")).asBytes();
   const UEe = enc.get(P.PDFName.of("UE")), OEe = enc.get(P.PDFName.of("OE"));
@@ -444,27 +463,59 @@ async function unlockInPlace(doc, password) {
   if (!(enc instanceof P.PDFDict)) return false;
   const filter = enc.get(P.PDFName.of("Filter"));
   if (filter && filter.asString && filter.asString() !== "/Standard") {
-    throw new Error("This document uses a security handler this editor cannot open.");
+    throw new Error("Unsupported security handler: only the ISO 32000 Standard handler is implemented.");
   }
   const Vv = enc.get(P.PDFName.of("V")), Rv = enc.get(P.PDFName.of("R"));
   const V = Vv ? Vv.asNumber() : 0, R = Rv ? Rv.asNumber() : (V >= 5 ? 6 : 3);
+  const emV = enc.get(P.PDFName.of("EncryptMetadata"));
+  // Optional, defaults to true (Table 21). Feeds Algorithm 2 step (f).
+  const encryptMetadata = emV == null ? undefined
+    : (typeof emV.asBoolean === "function" ? emV.asBoolean() : !!emV.value);
 
   let cipherFor;
   if (V >= 5) {
     cipherFor = await resolveAes(enc, P, password, R);
   } else if (V === 4) {
-    // /V4 crypt filters: AESV2 (AES-128) is not implemented; RC4-in-V4 is.
-    const cf = enc.get(P.PDFName.of("CF"));
-    let cfm = "";
-    try {
-      const std = cf && cf.get(P.PDFName.of("StdCF"));
-      const m = std && std.get(P.PDFName.of("CFM"));
-      cfm = m && m.asString ? m.asString() : "";
-    } catch (e) {}
-    if (/AESV2/.test(cfm)) throw new Error("This PDF uses AES-128 protection this editor cannot open yet. Re-save it without a password and try again.");
-    cipherFor = await resolveRc4(enc, ctx, P, password, R, V);
+    // /V4 crypt filters. Table 20: the filter NAME comes from /StmF and /StrF —
+    // it need not be "StdCF", the two may differ, and either may be /Identity.
+    // Any of these values may legally be an indirect reference, so look them up.
+    const deref = (v) => { try { return v == null ? v : (ctx.lookup(v) || v); } catch (e) { return v; } };
+    const nameOf = (v) => { const d = deref(v); return d && d.asString ? d.asString() : ""; };
+    const cf = deref(enc.get(P.PDFName.of("CF")));
+    const cfmFor = (which) => {
+      const fname = nameOf(enc.get(P.PDFName.of(which))) || "/Identity";
+      if (fname === "/Identity") return "Identity";
+      const key = fname.replace(/^\//, "");
+      const entry = cf && cf.get ? deref(cf.get(P.PDFName.of(key))) : null;
+      // Table 20: a name resolving to neither a /CF key nor a standard filter is a
+      // MALFORMED file. Never fail open to Identity — that would report success on
+      // bytes we never decrypted and then strip /Encrypt.
+      if (!entry || !entry.get) throw new Error("Malformed security handler: crypt filter " + fname + " is not defined in /CF.");
+      const m = deref(entry.get(P.PDFName.of("CFM")));
+      const cfm = m && m.asString ? m.asString() : "";
+      if (cfm === "/None") return "Identity";
+      if (cfm === "/V2") return "RC4";
+      if (cfm === "/AESV2") return "AESV2";
+      if (cfm === "/AESV3") return "AESV3";
+      throw new Error("Unsupported crypt filter method " + (cfm || "(missing)") + " in /CF /" + key + ".");
+    };
+    const stm = cfmFor("StmF"), str = cfmFor("StrF");
+    // /EFF (Table 20) falls back to /StmF only when ABSENT. Acrobat's "encrypt only
+    // attachments" mode writes /StmF /Identity /StrF /Identity /EFF /StdCF: passing
+    // everything through and then stripping /Encrypt would leave the attachment as
+    // ciphertext with the key material needed to recover it deleted — irreversible.
+    if (enc.get(P.PDFName.of("EFF")) && cfmFor("EFF") !== stm) {
+      throw new Error("This PDF encrypts embedded files separately (/EFF), which this module cannot decrypt yet.");
+    }
+    if (stm === "AESV2" || str === "AESV2") {
+      throw new Error("Unsupported encryption: AES-128 (/AESV2) is not implemented.");
+    }
+    if (stm === "AESV3" || str === "AESV3") {
+      throw new Error("Unsupported encryption: /AESV3 declared at /V 4; only /V 5 AES-256 is implemented.");
+    }
+    cipherFor = await resolveRc4(enc, ctx, P, password, R, V, encryptMetadata);
   } else {
-    cipherFor = await resolveRc4(enc, ctx, P, password, R, V);
+    cipherFor = await resolveRc4(enc, ctx, P, password, R, V, encryptMetadata);
   }
 
   await eachObject(doc, cipherFor, encRef);   // decrypt everything but /Encrypt

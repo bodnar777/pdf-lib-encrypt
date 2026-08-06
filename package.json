@@ -1,6 +1,6 @@
 {
   "name": "pdf-lib-encrypt",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "PDF encryption for pdf-lib: AES-256 (/V5 /R6) password protection and unlock, with validated passwords and RC4-128 legacy compatibility. Pure JS on WebCrypto, zero dependencies.",
   "type": "module",
   "main": "src/index.js",

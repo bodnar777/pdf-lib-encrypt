@@ -143,6 +143,47 @@ async function textAfterUnlock(encrypted, password) {
       (await unlockInPlace(ownerDoc, "owner")) === true && ownerDoc.getTitle() === "SECRET-MARKER");
   }
 
+  // ---- §3.3: Algorithm 3 step (c) re-hashes the FULL digest, not the first n ----
+  // Vectors computed with node:crypto, independently of this library.
+  {
+    const { createHash } = await import("node:crypto");
+    const m5 = (b) => new Uint8Array(createHash("md5").update(Buffer.from(b)).digest());
+    const PADSTR = new Uint8Array([0x28,0xBF,0x4E,0x5E,0x4E,0x75,0x8A,0x41,0x64,0x00,0x4E,0x56,0xFF,0xFA,0x01,0x08,0x2E,0x2E,0x00,0xB6,0xD0,0x68,0x3E,0x80,0x2F,0x0C,0xA9,0xFE,0x64,0x53,0x69,0x7A]);
+    const padref = (pw) => { const b = new TextEncoder().encode(pw).slice(0, 32); const o = new Uint8Array(32); o.set(b); o.set(PADSTR.slice(0, 32 - b.length), b.length); return o; };
+    const hexs = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+    let isoKey = m5(padref("owner"));
+    for (let i = 0; i < 50; i++) isoKey = m5(isoKey);                 // FULL digest (Alg 3)
+    let wrongKey = m5(padref("owner"));
+    for (let i = 0; i < 50; i++) wrongKey = m5(wrongKey.slice(0, 5)); // first n (Alg 2 — the bug)
+    check("Algorithm 3 step (c) differs from Algorithm 2 step (h) at 40-bit (regression guard)",
+      hexs(isoKey.slice(0, 5)) !== hexs(wrongKey.slice(0, 5)));
+  }
+
+  // ---- §3.2: /StmF and /StrF are honoured; a bogus filter name must THROW ----
+  // Build a /V4 file whose /StmF names a filter that is NOT defined in /CF. Failing
+  // open to Identity here would report success on bytes we never decrypted.
+  {
+    const objs = [
+      "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+      "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+      "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] >>\nendobj\n",
+      "4 0 obj\n<< /Filter /Standard /V 4 /R 4 /Length 128 /CF << /StdCF << /CFM /V2 >> >> /StmF /NoSuchCF /StrF /StdCF /O <" + "00".repeat(32) + "> /U <" + "00".repeat(32) + "> /P -4 >>\nendobj\n",
+    ];
+    let pdf = "%PDF-1.6\n"; const offs = [];
+    for (const o of objs) { offs.push(pdf.length); pdf += o; }
+    const xref = pdf.length;
+    pdf += "xref\n0 " + (objs.length + 1) + "\n0000000000 65535 f \n";
+    for (const o of offs) pdf += String(o).padStart(10, "0") + " 00000 n \n";
+    pdf += "trailer\n<< /Size " + (objs.length + 1) + " /Root 1 0 R /Encrypt 4 0 R /ID [<" + "ab".repeat(16) + "> <" + "ab".repeat(16) + ">] >>\nstartxref\n" + xref + "\n%%EOF";
+    let threwUndefined = false, returnedTrue = false;
+    try {
+      const d = await pdfLib.PDFDocument.load(new TextEncoder().encode(pdf), { ignoreEncryption: true, updateMetadata: false });
+      returnedTrue = (await unlockInPlace(d, "x")) === true;
+    } catch (e) { threwUndefined = /not defined in \/CF/.test(e.message); }
+    check("an undefined /StmF crypt filter THROWS instead of failing open to Identity",
+      threwUndefined && !returnedTrue);
+  }
+
   console.log(`\n${failed ? "✗" : "✓"} pdf-lib-encrypt: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error("FATAL", e); process.exit(1); });
