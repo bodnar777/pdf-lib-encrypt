@@ -1,3 +1,6 @@
 node_modules/
 package-lock.json
 .DS_Store
+# local working reference for the AES-128 cipher — NOT shippable (no guards;
+# see marketing/EXECUTOR-TASK §4.4). Kept on disk, never published.
+.reference/
