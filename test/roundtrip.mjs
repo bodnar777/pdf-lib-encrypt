@@ -296,6 +296,36 @@ async function textAfterUnlock(encrypted, password) {
     }
   }
 
+  // ---- headline properties: strength and metadata fidelity -----------------
+  // Both are claimed in the README, so both are pinned here. The interop check
+  // uses @cantoo/pdf-lib as an INDEPENDENT implementation of the spec.
+  {
+    const doc = await pdfLib.PDFDocument.create();
+    doc.addPage([200, 100]);
+    doc.setTitle("TITLE-MARKER"); doc.setAuthor("AUTHOR-MARKER"); doc.setSubject("SUBJ-MARKER");
+    const encd = await lock(await doc.save(), "abcd");
+
+    const h = latin1(encd.slice(0, 2500));
+    check("writes AES-256 (/V5 /R6 /AESV3), not the older AES-128",
+      /\/V 5/.test(h) && /\/R 6/.test(h) && /AESV3/.test(h) && !/AESV2/.test(h));
+
+    const back = await pdfLib.PDFDocument.load(encd, { ignoreEncryption: true, updateMetadata: false });
+    await unlockInPlace(back, "abcd");
+    const re = await pdfLib.PDFDocument.load(await back.save({ useObjectStreams: false }), { updateMetadata: false });
+    check("document metadata survives the encrypt/decrypt round-trip intact",
+      re.getTitle() === "TITLE-MARKER" && re.getAuthor() === "AUTHOR-MARKER" && re.getSubject() === "SUBJ-MARKER");
+
+    let interop = false, interopTitle = null;
+    try {
+      const cantoo = await import("@cantoo/pdf-lib");
+      const x = await cantoo.PDFDocument.load(encd, { password: "abcd" });
+      interopTitle = String(x.getTitle());
+      interop = x.getPageCount() === 1;
+    } catch (e) { /* reported by the check */ }
+    check("an independent implementation opens our output and reads its metadata",
+      interop && interopTitle === "TITLE-MARKER");
+  }
+
   console.log(`\n${failed ? "✗" : "✓"} pdf-lib-encrypt: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error("FATAL", e); process.exit(1); });

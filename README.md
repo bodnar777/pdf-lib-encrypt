@@ -1,6 +1,11 @@
 # pdf-lib-encrypt
 
-**AES-256 password protection (and unlock) for [pdf-lib](https://github.com/Hopding/pdf-lib).**
+**AES-256 password protection for [pdf-lib](https://github.com/Hopding/pdf-lib) — and unlocking
+of the files it can safely open.**
+
+Writes `/V5 /R6 /AESV3` (AES-256, PDF 2.0) and keeps document metadata intact. Reads AES-256 and
+RC4; **refuses** AES-128 and compressed object streams rather than hand back a damaged document —
+see [Support matrix](#support-matrix) before choosing it.
 
 Stock pdf-lib ships **no encryption support at all** — verified against 1.17.1, its current
 release. People have asked since 2019
@@ -154,11 +159,12 @@ This is a small module in a space that already has bigger players. Worth knowing
 choose this one:
 
 - **[`@cantoo/pdf-lib`](https://www.npmjs.com/package/@cantoo/pdf-lib)** — a maintained fork of
-  pdf-lib (~428k weekly downloads) that does both sides: it encrypts via `doc.encrypt({...})`
-  before `save()`, and decrypts via `load(bytes, { password })`. If you are willing to swap your
-  `pdf-lib` dependency for a fork, it is the more complete option and you should probably use it.
-  Choose this module only if you must keep the upstream `pdf-lib` package and add encryption
-  beside it.
+  pdf-lib (~428k weekly downloads) that does both sides: `doc.encrypt({...})` before `save()`,
+  and `load(bytes, { password })` to open. **It reads AES-128 and compressed object streams,
+  which this module refuses** — so for *opening* arbitrary protected files it is the more capable
+  choice, and if you can swap your dependency for a fork you should probably use it.
+  Two measured caveats if you are *writing* protection: it emits `/V4 /R4 /AESV2` (AES-128,
+  2008-era), and in our tests `setTitle`/`setAuthor` did not survive its encrypt round-trip.
 - **[`@pdfsmaller/pdf-encrypt`](https://www.npmjs.com/package/@pdfsmaller/pdf-encrypt)** — also
   declares `pdf-lib` as a peer dependency, so it too works with the upstream package rather than
   a fork, and writes the same `/V5 /R6 /AESV3`. `@pdfsmaller/pdf-decrypt` covers the other
@@ -168,10 +174,14 @@ choose this one:
   native binary or a multi-megabyte WASM payload, and it operates on files rather than on a
   `PDFDocument` you already have in memory.
 
-What is actually left as a differentiator is narrow: **a single ES module with zero
-dependencies, operating on a `PDFDocument` you already hold in memory** (`unlockInPlace`)
-rather than on a file or a byte buffer. If that does not matter to you, one of the packages
-above is likely the better choice.
+**Where this module is the better pick:** you are *writing* protection and you want the modern
+cipher and your metadata intact — it emits AES-256 (`/V5 /R6 /AESV3`) and preserves
+`/Info` across the round-trip, both pinned by tests. It is also a single ES module with zero
+dependencies that works on a `PDFDocument` you already hold in memory.
+
+**Where it is not:** *opening* arbitrary protected PDFs. AES-128 and compressed object streams
+are the common shapes in the wild and this module refuses both, by design, rather than return a
+damaged document. If that is your use case, use one of the packages above.
 
 ## Testing
 
