@@ -260,10 +260,12 @@ async function textAfterUnlock(encrypted, password) {
   // fixture is produced by @cantoo/pdf-lib (a real encryptor, object streams on by
   // default), so this is the shape a user actually hits.
   {
+    // @cantoo/pdf-lib is a devDependency precisely so this never silently skips:
+    // it is an INDEPENDENT encryptor, so the fixture cannot agree with our bugs.
     let cantoo = null;
-    try { cantoo = await import("@cantoo/pdf-lib"); } catch (e) { /* optional dev dep */ }
+    try { cantoo = await import("@cantoo/pdf-lib"); } catch (e) { /* reported below */ }
     if (!cantoo) {
-      console.log("  --  object-stream guard SKIPPED (@cantoo/pdf-lib not installed)");
+      check("object-stream guard fixtures are available (@cantoo/pdf-lib installed)", false);
     } else {
       const mk = async (useObjectStreams) => {
         const d = await cantoo.PDFDocument.create();
