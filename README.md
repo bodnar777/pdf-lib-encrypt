@@ -3,12 +3,13 @@
 **AES-256 password protection (and unlock) for [pdf-lib](https://github.com/Hopding/pdf-lib).**
 
 Stock pdf-lib ships **no encryption support at all** — verified against 1.17.1, its current
-release. People have asked since 2019: [#243](https://github.com/Hopding/pdf-lib/issues/243)
-and [#917](https://github.com/Hopding/pdf-lib/issues/917) were both closed in 2021 pointing at
-the encryption PR [#1015](https://github.com/Hopding/pdf-lib/pull/1015), which has sat unmerged
-ever since; [#1680](https://github.com/Hopding/pdf-lib/issues/1680) is still open and
-unanswered. This module implements the ISO 32000 **standard security handler** on pdf-lib's own
-parsed object graph:
+release. People have asked since 2019
+([#243](https://github.com/Hopding/pdf-lib/issues/243),
+[#917](https://github.com/Hopding/pdf-lib/issues/917), both closed in September 2021 without the
+feature landing), the encryption PR
+[#1015](https://github.com/Hopding/pdf-lib/pull/1015) has been open since October 2021, and
+[#1680](https://github.com/Hopding/pdf-lib/issues/1680) is still unanswered. This module
+implements the ISO 32000 **standard security handler** on pdf-lib's own parsed object graph:
 
 - **Write: AES-256** (`/V5 /R6 /AESV3` — PDF 2.0, opens in Acrobat X+, Preview, pdf.js and other current viewers).
 - **Read/unlock: AES-256 and RC4** (R2/R3/R4-V2); AES-128 (`/AESV2`) is detected and
@@ -140,7 +141,7 @@ handler throws with an explanatory message instead of silently producing a corru
 
 ## Alternatives
 
-This is a small module in a space that already has a bigger player. Worth knowing before you
+This is a small module in a space that already has bigger players. Worth knowing before you
 choose this one:
 
 - **[`@cantoo/pdf-lib`](https://www.npmjs.com/package/@cantoo/pdf-lib)** — a maintained fork of
@@ -149,11 +150,19 @@ choose this one:
   `pdf-lib` dependency for a fork, it is the more complete option and you should probably use it.
   Choose this module only if you must keep the upstream `pdf-lib` package and add encryption
   beside it.
+- **[`@pdfsmaller/pdf-encrypt`](https://www.npmjs.com/package/@pdfsmaller/pdf-encrypt)** — also
+  declares `pdf-lib` as a peer dependency, so it too works with the upstream package rather than
+  a fork, and writes the same `/V5 /R6 /AESV3`. `@pdfsmaller/pdf-decrypt` covers the other
+  direction. Several other packages (`pdf-lib-with-encrypt`, `pdf-lib-plus-encrypt`) target the
+  same need.
 - **qpdf-based tools** (`node-qpdf`, qpdf-wasm) — a mature C++ implementation, but it means a
   native binary or a multi-megabyte WASM payload, and it operates on files rather than on a
   `PDFDocument` you already have in memory.
 
-This module's niche is narrow on purpose: **encryption bolted onto upstream `pdf-lib`, without swapping your dependency for a fork.**
+What is actually left as a differentiator is narrow: **a single ES module with zero
+dependencies, operating on a `PDFDocument` you already hold in memory** (`unlockInPlace`)
+rather than on a file or a byte buffer. If that does not matter to you, one of the packages
+above is likely the better choice.
 
 ## Testing
 

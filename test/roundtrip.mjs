@@ -184,6 +184,76 @@ async function textAfterUnlock(encrypted, password) {
       threwUndefined && !returnedTrue);
   }
 
+  // ---- §0.1/§0.2: per-filter ciphers. /StmF and /StrF may differ and either may
+  // be /Identity. Applying ONE cipher to both destroys data — RC4 is symmetric, so
+  // running it over already-plaintext bytes ENCRYPTS them while unlockInPlace()
+  // still reports success. Fixtures are built with node:crypto, not this library.
+  {
+    const { createHash } = await import("node:crypto");
+    const m5 = (b) => new Uint8Array(createHash("md5").update(Buffer.from(b)).digest());
+    const cc = (a) => { const t = a.reduce((n, x) => n + x.length, 0); const o = new Uint8Array(t); let k = 0; for (const x of a) { o.set(x, k); k += x.length; } return o; };
+    const PADS = new Uint8Array([0x28,0xBF,0x4E,0x5E,0x4E,0x75,0x8A,0x41,0x64,0x00,0x4E,0x56,0xFF,0xFA,0x01,0x08,0x2E,0x2E,0x00,0xB6,0xD0,0x68,0x3E,0x80,0x2F,0x0C,0xA9,0xFE,0x64,0x53,0x69,0x7A]);
+    const pd = (pw) => { const b = new TextEncoder().encode(pw).slice(0, 32); const o = new Uint8Array(32); o.set(b); o.set(PADS.slice(0, 32 - b.length), b.length); return o; };
+    const p32le = (v) => new Uint8Array([v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255]);
+    const hx = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+    const rc4r = (key, data) => { const S = new Uint8Array(256); for (let i = 0; i < 256; i++) S[i] = i;
+      for (let i = 0, j = 0; i < 256; i++) { j = (j + S[i] + key[i % key.length]) & 255; [S[i], S[j]] = [S[j], S[i]]; }
+      const o = new Uint8Array(data.length);
+      for (let n = 0, i = 0, j = 0; n < data.length; n++) { i = (i + 1) & 255; j = (j + S[i]) & 255; [S[i], S[j]] = [S[j], S[i]]; o[n] = data[n] ^ S[(S[i] + S[j]) & 255]; }
+      return o; };
+    const ID0 = new Uint8Array(16).fill(0xAB), PERM = -4, NN = 16;
+    let oK = m5(pd("owner")); for (let i = 0; i < 50; i++) oK = m5(oK); oK = oK.slice(0, NN);
+    let Ov = pd("user"); for (let i = 0; i <= 19; i++) { const k = new Uint8Array(NN); for (let j = 0; j < NN; j++) k[j] = oK[j] ^ i; Ov = rc4r(k, Ov); }
+    let fk = m5(cc([pd("user"), Ov, p32le(PERM), ID0])); for (let i = 0; i < 50; i++) fk = m5(fk.slice(0, NN)); fk = fk.slice(0, NN);
+    let Uv = m5(cc([PADS, ID0])).slice(0, 16); for (let i = 0; i <= 19; i++) { const k = new Uint8Array(NN); for (let j = 0; j < NN; j++) k[j] = fk[j] ^ i; Uv = rc4r(k, Uv); }
+    Uv = cc([Uv, new Uint8Array(16)]);
+    const oKey = (num, gen) => m5(cc([fk, new Uint8Array([num & 255, (num >> 8) & 255, (num >> 16) & 255, gen & 255, (gen >> 8) & 255])])).slice(0, Math.min(NN + 5, 16));
+    const STREAM = new TextEncoder().encode("STREAM-PLAINTEXT-DO-NOT-TOUCH");
+
+    const build = (V, stmF, strF) => {
+      const t = new TextEncoder().encode("SECRET-MARKER");
+      const tOut = strF === "/Identity" ? t : rc4r(oKey(1, 0), t);
+      const sOut = stmF === "/Identity" ? STREAM : rc4r(oKey(5, 0), STREAM);
+      const objs = [
+        `1 0 obj\n<< /Title <${hx(tOut)}> >>\nendobj\n`,
+        `2 0 obj\n<< /Type /Catalog /Pages 3 0 R >>\nendobj\n`,
+        `3 0 obj\n<< /Type /Pages /Kids [4 0 R] /Count 1 >>\nendobj\n`,
+        `4 0 obj\n<< /Type /Page /Parent 3 0 R /MediaBox [0 0 200 100] >>\nendobj\n`,
+        `6 0 obj\n<< /Filter /Standard /V ${V} /R 4 /Length 128 /CF << /StdCF << /CFM /V2 /Length 16 >> >> /StmF ${stmF} /StrF ${strF} /O <${hx(Ov)}> /U <${hx(Uv)}> /P ${PERM} >>\nendobj\n`,
+      ];
+      let body = "%PDF-1.6\n"; const offs = [];
+      for (const o of objs) { offs.push(body.length); body += o; }
+      const so = body.length;
+      const head = new TextEncoder().encode(body + `5 0 obj\n<< /Length ${sOut.length} >>\nstream\n`);
+      let out = cc([head, sOut, new TextEncoder().encode("\nendstream\nendobj\n")]);
+      const xr = out.length;
+      let x = "xref\n0 7\n0000000000 65535 f \n";
+      for (const o of [offs[0], offs[1], offs[2], offs[3], so, offs[4]]) x += String(o).padStart(10, "0") + " 00000 n \n";
+      x += `trailer\n<< /Size 7 /Root 2 0 R /Encrypt 6 0 R /Info 1 0 R /ID [<${hx(ID0)}> <${hx(ID0)}>] >>\nstartxref\n${xr}\n%%EOF`;
+      return cc([out, new TextEncoder().encode(x)]);
+    };
+
+    const openIt = async (V, stmF, strF) => {
+      const d = await pdfLib.PDFDocument.load(build(V, stmF, strF), { ignoreEncryption: true, updateMetadata: false });
+      const removed = await unlockInPlace(d, "user");
+      let sb = null;
+      for (const [, o] of d.context.enumerateIndirectObjects()) if (o instanceof pdfLib.PDFRawStream) sb = o.contents;
+      return { removed, title: d.getTitle(), streamOk: sb && Buffer.from(sb).equals(Buffer.from(STREAM)) };
+    };
+
+    const base = await openIt(4, "/StdCF", "/StdCF");
+    check("/V4 baseline: both filters RC4 round-trips", base.removed && base.title === "SECRET-MARKER" && base.streamOk);
+    const mixed = await openIt(4, "/Identity", "/StdCF");
+    check("/StmF /Identity + /StrF RC4: the plaintext stream is NOT re-encrypted",
+      mixed.removed && mixed.title === "SECRET-MARKER" && mixed.streamOk);
+    const bothId = await openIt(4, "/Identity", "/Identity");
+    check("/StmF and /StrF both /Identity: nothing is touched",
+      bothId.removed && bothId.title === "SECRET-MARKER" && bothId.streamOk);
+    let v5Threw = false;
+    try { await openIt(5, "/StdCF", "/StdCF"); } catch (e) { v5Threw = /only AESV3 is implemented/.test(e.message); }
+    check("/V5 declaring a non-AESV3 filter THROWS (crypt filters are checked at V>=5 too)", v5Threw);
+  }
+
   console.log(`\n${failed ? "✗" : "✓"} pdf-lib-encrypt: ${passed} passed, ${failed} failed`);
   process.exit(failed ? 1 : 0);
 })().catch((e) => { console.error("FATAL", e); process.exit(1); });

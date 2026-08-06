@@ -1,6 +1,6 @@
 {
   "name": "pdf-lib-encrypt",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "PDF encryption for pdf-lib: AES-256 (/V5 /R6) password protection and unlock, with validated passwords and RC4-128 legacy compatibility. Pure JS on WebCrypto, zero dependencies.",
   "type": "module",
   "main": "src/index.js",
@@ -8,6 +8,7 @@
   "files": ["src", "README.md", "LICENSE"],
   "keywords": ["pdf", "pdf-lib", "encryption", "aes-256", "aes", "password", "protect", "encrypt", "decrypt", "unlock", "security", "iso-32000"],
   "peerDependencies": { "pdf-lib": ">=1.17.0" },
+  "devDependencies": { "pdf-lib": "^1.17.1" },
   "engines": { "node": ">=19" },
   "license": "MIT",
   "author": "DollarFix PDF (https://dollarfixpdf.com)",

@@ -1,8 +1,8 @@
 /**
  * pdf-lib-encrypt — PDF standard security handler for pdf-lib.
  *
- * pdf-lib ships no encryption support at all (Hopding/pdf-lib#243, #917, #1680;
- * PR #1015 open since 2021). This module
+ * pdf-lib ships no encryption support at all (asked for in Hopding/pdf-lib#243,
+ * #917 and #1680; PR #1015 open since October 2021). This module
  * implements the ISO 32000 standard security handler on pdf-lib's parsed object
  * graph: encrypt/decrypt every string and stream, add/remove /Encrypt.
  *
@@ -19,8 +19,8 @@
  *   lock(plainBytes, password, opts?)       // -> Promise<Uint8Array>, AES-256 default
  *   unlockInPlace(pdfDoc, password)         // -> Promise<boolean>, throws on wrong pw
  *
- * Extracted verbatim from the DollarFix PDF editor (https://dollarfixpdf.com),
- * where it is cross-validated against pdf.js on every release. MIT licensed.
+ * Originally written for the DollarFix PDF editor (https://dollarfixpdf.com) and
+ * maintained here; the two copies have since diverged. MIT licensed.
  */
 
 let _PDFLib = null;
@@ -271,18 +271,24 @@ async function transformStrings(o, P, cipher) {
 }
 
 // cipherFor(objectNumber, generationNumber) -> async (bytes) -> bytes
-async function eachObject(doc, cipherFor, skipRef) {
+// `ciphers` is { stm, str }: /StmF and /StrF may name DIFFERENT crypt filters and
+// either may be /Identity (Table 20). Applying one cipher to both destroys data —
+// RC4 is symmetric, so running it over already-plaintext bytes ENCRYPTS them, and
+// the caller would see unlockInPlace() return true over a wrecked document.
+// A null factory means Identity: leave those bytes completely alone.
+async function eachObject(doc, ciphers, skipRef) {
   const P = requirePdfLib(), ctx = doc.context;
   for (const [ref, obj] of ctx.enumerateIndirectObjects()) {
     if (skipRef && ref.objectNumber === skipRef.objectNumber && ref.generationNumber === skipRef.generationNumber) continue;
-    const cipher = cipherFor(ref.objectNumber, ref.generationNumber);
+    const strCipher = ciphers.str ? ciphers.str(ref.objectNumber, ref.generationNumber) : null;
+    const stmCipher = ciphers.stm ? ciphers.stm(ref.objectNumber, ref.generationNumber) : null;
     if (obj instanceof P.PDFRawStream) {
-      await transformStrings(obj.dict, P, cipher);
+      if (strCipher) await transformStrings(obj.dict, P, strCipher);
       // pdf-lib rewrites /Length from the real contents on serialize, so the
       // AES size change (IV + padding) needs no manual fix-up here.
-      ctx.assign(ref, P.PDFRawStream.of(obj.dict, await cipher(obj.contents)));
-    } else {
-      await transformStrings(obj, P, cipher);
+      if (stmCipher) ctx.assign(ref, P.PDFRawStream.of(obj.dict, await stmCipher(obj.contents)));
+    } else if (strCipher) {
+      await transformStrings(obj, P, strCipher);
     }
   }
 }
@@ -318,7 +324,8 @@ async function lockAes256(doc, password, Pperm) {
   const Perms = await aesEcbEncryptBlock(fileKey, perms);
 
   // AES-256 uses the file key directly for every object (no per-object key).
-  await eachObject(doc, () => (bytes) => aesv3Encrypt(fileKey, bytes), null);
+  const aesCipher = () => (bytes) => aesv3Encrypt(fileKey, bytes);
+  await eachObject(doc, { stm: aesCipher, str: aesCipher }, null);
 
   const name = (n) => P.PDFName.of(n);
   const cfEntry = P.PDFDict.withContext(ctx);
@@ -355,10 +362,11 @@ async function lockRc4(doc, password, Pperm) {
   const O = computeO(password, password);
   const key = computeKey(password, O, Pperm, id);
   const U = computeU(key, id);
-  await eachObject(doc, (num, gen) => {
+  const rc4Cipher = (num, gen) => {
     const ok = objKey(key, num, gen);
     return async (bytes) => rc4(ok, bytes);
-  }, null);
+  };
+  await eachObject(doc, { stm: rc4Cipher, str: rc4Cipher }, null);
   const enc = P.PDFDict.withContext(ctx);
   enc.set(P.PDFName.of("Filter"), P.PDFName.of("Standard"));
   enc.set(P.PDFName.of("V"), P.PDFNumber.of(2));
@@ -396,7 +404,7 @@ async function lock(plainBytes, password, opts) {
 const WRONG_PW = "Wrong password for this PDF.";
 
 // Returns { cipherFor } for a validated password, or throws.
-async function resolveRc4(enc, ctx, P, password, R, V, encryptMetadata) {
+async function resolveRc4(enc, ctx, P, password, R, V, encryptMetadata, cfLenBits) {
   const O = enc.get(P.PDFName.of("O")).asBytes();
   const Ustored = enc.get(P.PDFName.of("U")).asBytes();
   const Pn = enc.get(P.PDFName.of("P")).asNumber() | 0;
@@ -406,8 +414,11 @@ async function resolveRc4(enc, ctx, P, password, R, V, encryptMetadata) {
   // /Length is in BITS. R2 (/V 1) is fixed at 40-bit; for V2+ we keep 128-bit as
   // the fallback because that is what this library writes and what virtually every
   // /V 2 producer uses, even though the spec's nominal default is 40.
-  const lenV = enc.get(P.PDFName.of("Length"));
-  const declaredBits = lenV && lenV.asNumber ? lenV.asNumber() : 0;
+  const lenV = ctx.lookup(enc.get(P.PDFName.of("Length")));
+  // §0.4: /Length may be declared ONLY inside the /CF entry; ignoring that derived
+  // the wrong key length and rejected a correct password. Prefer the top-level
+  // value, fall back to whatever the crypt filter declared.
+  const declaredBits = (lenV && lenV.asNumber ? lenV.asNumber() : 0) || (cfLenBits || 0);
   // /V 1 and R2 are 40-bit by definition; otherwise trust a declared /Length and
   // fall back to 128-bit (what this library writes and what /V 2 producers use).
   const keyLen = (R === 2 || V === 1) ? 5
@@ -422,7 +433,7 @@ async function resolveRc4(enc, ctx, P, password, R, V, encryptMetadata) {
   let key = check(padPw(password));
   if (!key) key = check(userPwFromO(password, O, R, keyLen));  // maybe it's the OWNER password
   if (!key) throw new Error(WRONG_PW);
-  return (num, gen) => { const ok = objKey(key, num, gen); return async (bytes) => rc4(ok, bytes); };
+  return key;   // raw file key; unlockInPlace builds the per-filter ciphers
 }
 
 async function resolveAes(enc, P, password, R) {
@@ -440,7 +451,7 @@ async function resolveAes(enc, P, password, R) {
     if (!UE) throw new Error("This PDF's security handler is malformed.");
     const inter = await hash2B(pw, U.subarray(40, 48), null, R);
     const fileKey = await aesCbcDecryptNoPad(inter, ZERO_IV, UE);
-    return () => (bytes) => aesv3Decrypt(fileKey, bytes);
+    return fileKey;
   }
   // owner password?
   const oHash = await hash2B(pw, O.subarray(32, 40), U.subarray(0, 48), R);
@@ -448,7 +459,7 @@ async function resolveAes(enc, P, password, R) {
     if (!OE) throw new Error("This PDF's security handler is malformed.");
     const inter = await hash2B(pw, O.subarray(40, 48), U.subarray(0, 48), R);
     const fileKey = await aesCbcDecryptNoPad(inter, ZERO_IV, OE);
-    return () => (bytes) => aesv3Decrypt(fileKey, bytes);
+    return fileKey;
   }
   throw new Error(WRONG_PW);
 }
@@ -467,39 +478,51 @@ async function unlockInPlace(doc, password) {
   }
   const Vv = enc.get(P.PDFName.of("V")), Rv = enc.get(P.PDFName.of("R"));
   const V = Vv ? Vv.asNumber() : 0, R = Rv ? Rv.asNumber() : (V >= 5 ? 6 : 3);
-  const emV = enc.get(P.PDFName.of("EncryptMetadata"));
+
+  // Any dictionary value may legally be an indirect reference (§0.3/§0.4: an
+  // indirect /EncryptMetadata used to read as false and reject a correct password).
+  const deref = (v) => { try { return v == null ? v : (ctx.lookup(v) || v); } catch (e) { return v; } };
+  const emV = deref(enc.get(P.PDFName.of("EncryptMetadata")));
   // Optional, defaults to true (Table 21). Feeds Algorithm 2 step (f).
   const encryptMetadata = emV == null ? undefined
-    : (typeof emV.asBoolean === "function" ? emV.asBoolean() : !!emV.value);
+    : (typeof emV.asBoolean === "function" ? emV.asBoolean()
+      : (typeof emV.value === "boolean" ? emV.value : undefined));
 
-  let cipherFor;
-  if (V >= 5) {
-    cipherFor = await resolveAes(enc, P, password, R);
-  } else if (V === 4) {
-    // /V4 crypt filters. Table 20: the filter NAME comes from /StmF and /StrF —
-    // it need not be "StdCF", the two may differ, and either may be /Identity.
-    // Any of these values may legally be an indirect reference, so look them up.
-    const deref = (v) => { try { return v == null ? v : (ctx.lookup(v) || v); } catch (e) { return v; } };
-    const nameOf = (v) => { const d = deref(v); return d && d.asString ? d.asString() : ""; };
-    const cf = deref(enc.get(P.PDFName.of("CF")));
-    const cfmFor = (which) => {
-      const fname = nameOf(enc.get(P.PDFName.of(which))) || "/Identity";
-      if (fname === "/Identity") return "Identity";
-      const key = fname.replace(/^\//, "");
-      const entry = cf && cf.get ? deref(cf.get(P.PDFName.of(key))) : null;
-      // Table 20: a name resolving to neither a /CF key nor a standard filter is a
-      // MALFORMED file. Never fail open to Identity — that would report success on
-      // bytes we never decrypted and then strip /Encrypt.
-      if (!entry || !entry.get) throw new Error("Malformed security handler: crypt filter " + fname + " is not defined in /CF.");
-      const m = deref(entry.get(P.PDFName.of("CFM")));
-      const cfm = m && m.asString ? m.asString() : "";
-      if (cfm === "/None") return "Identity";
-      if (cfm === "/V2") return "RC4";
-      if (cfm === "/AESV2") return "AESV2";
-      if (cfm === "/AESV3") return "AESV3";
-      throw new Error("Unsupported crypt filter method " + (cfm || "(missing)") + " in /CF /" + key + ".");
-    };
-    const stm = cfmFor("StmF"), str = cfmFor("StrF");
+  // ---- crypt filters (Table 20) --------------------------------------------
+  // Resolved for EVERY /V >= 4, not just /V4: at /V5 the block used to be skipped
+  // entirely, so none of these guards applied there.
+  const nameOf = (v) => { const d = deref(v); return d && d.asString ? d.asString() : ""; };
+  const cf = deref(enc.get(P.PDFName.of("CF")));
+  let cfLenBits = 0;
+  const cfmFor = (which) => {
+    const fname = nameOf(enc.get(P.PDFName.of(which))) || "/Identity";
+    if (fname === "/Identity") return "Identity";
+    const key = fname.replace(/^\//, "");
+    const entry = cf && cf.get ? deref(cf.get(P.PDFName.of(key))) : null;
+    // Table 20: a name resolving to neither a /CF key nor a standard filter is a
+    // MALFORMED file. Never fail open to Identity — that would report success on
+    // bytes we never decrypted and then strip /Encrypt.
+    if (!entry || !entry.get) throw new Error("Malformed security handler: crypt filter " + fname + " is not defined in /CF.");
+    const lv = deref(entry.get(P.PDFName.of("Length")));
+    // §0.4: /Length may live only inside the /CF entry. It is in BYTES there per
+    // Table 25, though producers disagree — accept both readings.
+    if (lv && lv.asNumber) {
+      const n = lv.asNumber();
+      cfLenBits = Math.max(cfLenBits, n <= 16 ? n * 8 : n);
+    }
+    const m = deref(entry.get(P.PDFName.of("CFM")));
+    const cfm = m && m.asString ? m.asString() : "";
+    if (cfm === "/None") return "Identity";
+    if (cfm === "/V2") return "RC4";
+    if (cfm === "/AESV2") return "AESV2";
+    if (cfm === "/AESV3") return "AESV3";
+    throw new Error("Unsupported crypt filter method " + (cfm || "(missing)") + " in /CF /" + key + ".");
+  };
+
+  let stm = "RC4", str = "RC4";
+  if (V >= 4) {
+    stm = cfmFor("StmF");
+    str = cfmFor("StrF");
     // /EFF (Table 20) falls back to /StmF only when ABSENT. Acrobat's "encrypt only
     // attachments" mode writes /StmF /Identity /StrF /Identity /EFF /StdCF: passing
     // everything through and then stripping /Encrypt would leave the attachment as
@@ -507,18 +530,32 @@ async function unlockInPlace(doc, password) {
     if (enc.get(P.PDFName.of("EFF")) && cfmFor("EFF") !== stm) {
       throw new Error("This PDF encrypts embedded files separately (/EFF), which this module cannot decrypt yet.");
     }
-    if (stm === "AESV2" || str === "AESV2") {
-      throw new Error("Unsupported encryption: AES-128 (/AESV2) is not implemented.");
+    for (const [what, m] of [["streams", stm], ["strings", str]]) {
+      if (m === "AESV2") throw new Error("Unsupported encryption: AES-128 (/AESV2) is not implemented (" + what + ").");
+      if (V >= 5 && m !== "AESV3" && m !== "Identity") {
+        throw new Error("Unsupported encryption: /V 5 declares " + m + " for " + what + "; only AESV3 is implemented.");
+      }
+      if (V === 4 && m === "AESV3") {
+        throw new Error("Unsupported encryption: /AESV3 declared at /V 4; only /V 5 AES-256 is implemented.");
+      }
     }
-    if (stm === "AESV3" || str === "AESV3") {
-      throw new Error("Unsupported encryption: /AESV3 declared at /V 4; only /V 5 AES-256 is implemented.");
-    }
-    cipherFor = await resolveRc4(enc, ctx, P, password, R, V, encryptMetadata);
-  } else {
-    cipherFor = await resolveRc4(enc, ctx, P, password, R, V, encryptMetadata);
   }
 
-  await eachObject(doc, cipherFor, encRef);   // decrypt everything but /Encrypt
+  // A single cipher applied to both streams and strings destroys data whenever the
+  // two filters differ — RC4 is symmetric, so running it over already-plaintext
+  // bytes ENCRYPTS them. Build one factory per filter; Identity stays untouched.
+  let ciphers;
+  if (V >= 5) {
+    const fileKey = await resolveAes(enc, P, password, R);
+    const aes = () => (bytes) => aesv3Decrypt(fileKey, bytes);
+    ciphers = { stm: stm === "Identity" ? null : aes, str: str === "Identity" ? null : aes };
+  } else {
+    const fileKey = await resolveRc4(enc, ctx, P, password, R, V, encryptMetadata, cfLenBits);
+    const rc4f = (num, gen) => { const ok = objKey(fileKey, num, gen); return async (bytes) => rc4(ok, bytes); };
+    ciphers = { stm: stm === "Identity" ? null : rc4f, str: str === "Identity" ? null : rc4f };
+  }
+
+  await eachObject(doc, ciphers, encRef);     // decrypt everything but /Encrypt
   ctx.trailerInfo.Encrypt = undefined;        // drop it so the re-save is plaintext
   try { ctx.delete(encRef); } catch (e) {}
   return true;
